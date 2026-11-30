@@ -15,7 +15,9 @@ today's briefing from whatever has been staged, so a missing or unrecognised new
 block the episode.
 
 When an Anthropic key is configured, Claude rewrites the template script into a podcast-style
-script. Any Claude failure keeps the template text, so the episode is never blocked.
+script. Any Claude failure keeps the template text, so the episode is never blocked. If the config
+has local_conditions, today's weather and ski snow are fetched just before the rewrite and
+handed to Claude for a short opening segment; a fetch failure only drops that segment.
 """
 
 from __future__ import annotations
@@ -52,7 +54,11 @@ from hearletter_shared.object_store import ObjectStore, S3ObjectStore, get_json,
 from hearletter_shared.story_parsers import STORY_PARSERS
 
 if TYPE_CHECKING:  # the writer pulls in anthropic/pydantic; template mode doesn't need them
+    from hearletter_shared.local_conditions import LocalConditions
     from hearletter_shared.script_writer import ScriptWriter
+
+# Takes the episode's local ISO date; raises on failure.
+ConditionsFetcher = Callable[[str], "LocalConditions"]
 
 SES_SETUP_KEY_SUFFIX = "AMAZON_SES_SETUP_NOTIFICATION"
 SCRIPT_FILE_NAME = "script.json"
@@ -61,6 +67,8 @@ FLUSH_ACTION = "flush"
 _config: BriefingConfig | None = None
 _script_writer: ScriptWriter | None = None
 _script_writer_loaded = False
+_conditions_fetcher: ConditionsFetcher | None = None
+_conditions_fetcher_loaded = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +97,7 @@ def handler(event: dict[str, Any], context: object) -> dict[str, Any]:
             config=get_config(),
             now=datetime.now(UTC),
             script_writer=get_script_writer(),
+            conditions_fetcher=get_conditions_fetcher(),
         )
         log_json("briefing_flush_processed", briefings=results)
         return {"briefings": results}
@@ -102,6 +111,7 @@ def handler(event: dict[str, Any], context: object) -> dict[str, Any]:
         config=get_config(),
         now=datetime.now(UTC),
         script_writer=get_script_writer(),
+        conditions_fetcher=get_conditions_fetcher(),
     )
     log_json(
         "briefing_batch_processed",
@@ -133,6 +143,28 @@ def get_script_writer() -> ScriptWriter | None:
     return _script_writer
 
 
+def get_conditions_fetcher() -> ConditionsFetcher | None:
+    """None when the config has no local_conditions block."""
+
+    global _conditions_fetcher, _conditions_fetcher_loaded
+    if not _conditions_fetcher_loaded:
+        _conditions_fetcher = build_conditions_fetcher(get_config())
+        _conditions_fetcher_loaded = True
+    return _conditions_fetcher
+
+
+def build_conditions_fetcher(config: BriefingConfig) -> ConditionsFetcher | None:
+    local_config = config.local_conditions
+    if local_config is None:
+        return None
+    from hearletter_shared.local_conditions import fetch_local_conditions
+
+    def fetch(episode_date: str) -> LocalConditions:
+        return fetch_local_conditions(local_config, timezone=config.timezone, today=episode_date)
+
+    return fetch
+
+
 def process_batch(
     records: Iterable[dict[str, Any]],
     *,
@@ -141,6 +173,7 @@ def process_batch(
     config: BriefingConfig,
     now: datetime,
     script_writer: ScriptWriter | None = None,
+    conditions_fetcher: ConditionsFetcher | None = None,
 ) -> BatchOutcome:
     """Stage every email in the batch, then try to finish each affected day's briefing."""
 
@@ -173,6 +206,7 @@ def process_batch(
                 config=config,
                 created_at=iso(now),
                 script_writer=script_writer,
+                conditions_fetcher=conditions_fetcher,
             )
             outcome.briefings.append(
                 {"forwarder": forwarder, "episode_date": episode_date, **status}
@@ -285,6 +319,7 @@ def finalize_briefing(
     created_at: str,
     script_writer: ScriptWriter | None = None,
     required_sources: int | None = None,
+    conditions_fetcher: ConditionsFetcher | None = None,
 ) -> dict[str, Any]:
     """Write a script for the day's staged newsletters, at most once per distinct content.
 
@@ -327,7 +362,13 @@ def finalize_briefing(
         version=len(existing) + 1,
     )
     if script_writer is not None:
-        script = rewrite_script(script, newsletters, config=config, script_writer=script_writer)
+        script = rewrite_script(
+            script,
+            newsletters,
+            config=config,
+            script_writer=script_writer,
+            conditions_fetcher=conditions_fetcher,
+        )
     written = put_json(processed, key, script.to_dict(), if_absent=True)
     return {
         "status": "built" if written else "unchanged",
@@ -439,12 +480,19 @@ def rewrite_script(
     *,
     config: BriefingConfig,
     script_writer: ScriptWriter,
+    conditions_fetcher: ConditionsFetcher | None = None,
 ) -> BriefingScript:
     """Swap in the AI-written text, keeping the template draft; fall back on any failure."""
 
+    local_conditions = (
+        fetch_conditions(conditions_fetcher, script.episode_date) if conditions_fetcher else None
+    )
     try:
         text = script_writer.write(
-            newsletters=newsletters, config=config, episode_date=script.episode_date
+            newsletters=newsletters,
+            config=config,
+            episode_date=script.episode_date,
+            local_conditions=local_conditions,
         )
     except Exception as exc:
         log_json("script_writer_failed", writer=script_writer.name, error=repr(exc))
@@ -460,12 +508,25 @@ def rewrite_script(
     )
 
 
+def fetch_conditions(fetcher: ConditionsFetcher, episode_date: str) -> LocalConditions | None:
+    """Weather is a nice-to-have: any failure drops the local segment, never the episode."""
+
+    try:
+        conditions = fetcher(episode_date)
+    except Exception as exc:
+        log_json("local_conditions_failed", episode_date=episode_date, error=repr(exc))
+        return None
+    log_json("local_conditions_fetched", conditions=conditions.to_prompt_dict())
+    return conditions
+
+
 def flush_due_briefings(
     *,
     processed: ObjectStore,
     config: BriefingConfig,
     now: datetime,
     script_writer: ScriptWriter | None = None,
+    conditions_fetcher: ConditionsFetcher | None = None,
 ) -> list[dict[str, Any]]:
     """Deadline run: build today's briefing for every forwarder with anything staged."""
 
@@ -487,6 +548,7 @@ def flush_due_briefings(
             created_at=iso(now),
             script_writer=script_writer,
             required_sources=1,
+            conditions_fetcher=conditions_fetcher,
         )
         results.append({"forwarder": forwarder, "episode_date": episode_date, **status})
     return results

@@ -94,3 +94,53 @@ def test_optional_sources_parse_and_do_not_count_toward_readiness() -> None:
 def test_source_validation(override: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         parse_briefing_config({"sources": [{**SOURCE, **override}]})
+
+
+DENVER = {"name": "Denver", "latitude": 39.74, "longitude": -104.99}
+
+
+def test_local_conditions_parse_and_default_off() -> None:
+    assert parse_briefing_config({"sources": [SOURCE]}).local_conditions is None
+
+    raw = {
+        "weather": DENVER,
+        "ski_resorts": [{"name": "Copper Mountain", "latitude": 39.5, "longitude": -106.15}],
+    }
+    local = parse_briefing_config({"sources": [SOURCE], "local_conditions": raw}).local_conditions
+
+    assert local is not None and local.target_seconds == 40
+    assert [location.name for location in local.locations] == ["Denver", "Copper Mountain"]
+
+
+@pytest.mark.parametrize(
+    ("local_conditions", "match"),
+    [
+        ({"weather": {**DENVER, "latitude": 139.7}}, "out of range"),
+        ({"weather": {**DENVER, "name": " "}}, "need a name"),
+        ({"weather": DENVER, "target_seconds": 300}, "target_seconds"),
+        (
+            {
+                "weather": {**DENVER, "elevation_m": 1609},
+                "ski_resorts": [{"name": "Taos", "latitude": 36.6, "longitude": -105.45}],
+            },
+            "elevation_m",
+        ),
+    ],
+)
+def test_local_conditions_validation(local_conditions: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        parse_briefing_config({"sources": [SOURCE], "local_conditions": local_conditions})
+
+
+def test_repo_config_has_denver_and_the_four_resorts() -> None:
+    from hearletter_shared.config import REPO_CONFIG_PATH, load_briefing_config
+
+    local = load_briefing_config(REPO_CONFIG_PATH).local_conditions
+
+    assert local is not None and local.weather.name.startswith("Denver")
+    assert [resort.name for resort in local.ski_resorts] == [
+        "Winter Park",
+        "Arapahoe Basin",
+        "Copper Mountain",
+        "Taos Ski Valley",
+    ]

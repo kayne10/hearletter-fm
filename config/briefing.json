@@ -31,12 +31,47 @@
       }
     ],
     "rules": [
-      "Lead with the strongest tech or programming story of the day.",
+      "After the local weather and snow, lead with the strongest tech or programming story of the day.",
       "Cover every newsletter at least once.",
       "Merge the same story from different newsletters into one segment.",
       "Keep any single story under about 90 seconds.",
       "If there is a light or funny story, save it for last, just before the sign-off.",
       "Skip sponsored content, job posts, and product promotions."
+    ]
+  },
+  "local_conditions": {
+    "target_seconds": 40,
+    "weather": {
+      "name": "Denver, Colorado",
+      "latitude": 39.7392,
+      "longitude": -104.9903,
+      "elevation_m": 1609
+    },
+    "ski_resorts": [
+      {
+        "name": "Winter Park",
+        "latitude": 39.8868,
+        "longitude": -105.7625,
+        "elevation_m": 3050
+      },
+      {
+        "name": "Arapahoe Basin",
+        "latitude": 39.6425,
+        "longitude": -105.8719,
+        "elevation_m": 3500
+      },
+      {
+        "name": "Copper Mountain",
+        "latitude": 39.5022,
+        "longitude": -106.1497,
+        "elevation_m": 3350
+      },
+      {
+        "name": "Taos Ski Valley",
+        "latitude": 36.596,
+        "longitude": -105.4545,
+        "elevation_m": 3300
+      }
     ]
   },
   "sources": [
