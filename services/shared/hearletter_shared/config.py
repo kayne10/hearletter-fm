@@ -9,8 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from hearletter_domain.briefing import (
+    DEFAULT_LOCAL_SEGMENT_SECONDS,
     BriefingConfig,
     EditorialConfig,
+    LocalConditionsConfig,
+    Location,
     NewsletterSource,
     TopicWeight,
 )
@@ -58,6 +61,27 @@ def parse_briefing_config(raw: Mapping[str, Any]) -> BriefingConfig:
         allowed_forwarders=lowered(raw.get("allowed_forwarders", [])),
         flush_at=str(raw["flush_at"]) if raw.get("flush_at") else None,
         editorial=parse_editorial(raw.get("editorial") or {}),
+        local_conditions=parse_local_conditions(raw.get("local_conditions")),
+    )
+
+
+def parse_local_conditions(raw: Mapping[str, Any] | None) -> LocalConditionsConfig | None:
+    if not raw:
+        return None
+    return LocalConditionsConfig(
+        weather=parse_location(raw["weather"]),
+        ski_resorts=tuple(parse_location(item) for item in raw.get("ski_resorts", [])),
+        target_seconds=int(raw.get("target_seconds", DEFAULT_LOCAL_SEGMENT_SECONDS)),
+    )
+
+
+def parse_location(item: Mapping[str, Any]) -> Location:
+    elevation = item.get("elevation_m")
+    return Location(
+        name=str(item["name"]).strip(),
+        latitude=float(item["latitude"]),
+        longitude=float(item["longitude"]),
+        elevation_m=float(elevation) if elevation is not None else None,
     )
 
 
@@ -66,9 +90,7 @@ def parse_editorial(raw: Mapping[str, Any]) -> EditorialConfig:
     return EditorialConfig(
         target_minutes=float(raw.get("target_minutes", defaults.target_minutes)),
         words_per_minute=int(raw.get("words_per_minute", defaults.words_per_minute)),
-        candidates_per_source=int(
-            raw.get("candidates_per_source", defaults.candidates_per_source)
-        ),
+        candidates_per_source=int(raw.get("candidates_per_source", defaults.candidates_per_source)),
         topics=tuple(
             TopicWeight(
                 name=str(topic["name"]).strip(),

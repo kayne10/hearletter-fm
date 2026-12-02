@@ -179,3 +179,47 @@ def test_user_prompt_includes_newsletter_sections() -> None:
     newsletter = replace(NEWSLETTERS[1], stories=(story,))
 
     assert '"section": "Programming"' in build_user_prompt([newsletter], CONFIG, "2026-10-12")
+
+
+def sample_conditions() -> Any:
+    from hearletter_shared.local_conditions import (
+        CityWeather,
+        DayForecast,
+        LocalConditions,
+        ResortSnow,
+    )
+
+    day = DayForecast("light snow", 30, 15, 60, 1.5, 12)
+    return LocalConditions(
+        weather=CityWeather("Denver, Colorado", 22, "overcast", today=day, tomorrow=day),
+        ski_resorts=(ResortSnow("Winter Park", 6.2, 1.0, 4.0, today=day),),
+    )
+
+
+def test_local_conditions_reach_both_prompts_when_fetched() -> None:
+    client = fake_client(draft(LONG_TEXT))
+    writer = ClaudeScriptWriter(client_factory=lambda: client)
+
+    writer.write(
+        newsletters=NEWSLETTERS,
+        config=CONFIG,
+        episode_date="2026-10-12",
+        local_conditions=sample_conditions(),
+    )
+
+    call = client.beta.messages.calls[0]
+    prompt = call["messages"][0]["content"]
+    assert prompt.index("<local_conditions>") < prompt.index("<newsletters>")
+    assert '"name": "Winter Park"' in prompt and '"snowfall_yesterday_in": 6.2' in prompt
+    assert "Local weather and snow segment" in call["system"]
+    assert "about 40 seconds (roughly 100 words)" in call["system"]
+
+
+def test_no_local_segment_guidance_without_conditions() -> None:
+    client = fake_client(draft(LONG_TEXT))
+
+    write(client)
+
+    call = client.beta.messages.calls[0]
+    assert "<local_conditions>" not in call["messages"][0]["content"]
+    assert "Local weather and snow segment" not in call["system"]

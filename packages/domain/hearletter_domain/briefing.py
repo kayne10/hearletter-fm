@@ -11,6 +11,7 @@ from typing import Any
 
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 _LOCAL_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+DEFAULT_LOCAL_SEGMENT_SECONDS = 40
 
 
 def slugify(value: str) -> str:
@@ -88,6 +89,44 @@ class EditorialConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class Location:
+    """A named point to fetch conditions for. Elevation steers the forecast's downscaling."""
+
+    name: str
+    latitude: float
+    longitude: float
+    elevation_m: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("local_conditions locations need a name")
+        if not -90 <= self.latitude <= 90 or not -180 <= self.longitude <= 180:
+            raise ValueError(f"{self.name}: latitude/longitude out of range")
+
+
+@dataclass(frozen=True, slots=True)
+class LocalConditionsConfig:
+    """The listener's local weather spot and ski resorts for the opening segment."""
+
+    weather: Location
+    ski_resorts: tuple[Location, ...] = ()
+    target_seconds: int = DEFAULT_LOCAL_SEGMENT_SECONDS
+
+    def __post_init__(self) -> None:
+        if not 10 <= self.target_seconds <= 120:
+            raise ValueError("local_conditions.target_seconds must be between 10 and 120")
+        elevations = [location.elevation_m for location in self.locations]
+        if any(e is None for e in elevations) and any(e is not None for e in elevations):
+            raise ValueError("local_conditions: set elevation_m on every location or on none")
+
+    @property
+    def locations(self) -> tuple[Location, ...]:
+        """Weather location first, then resorts; the order of the forecast request."""
+
+        return (self.weather, *self.ski_resorts)
+
+
+@dataclass(frozen=True, slots=True)
 class BriefingConfig:
     """Which newsletters make up one briefing and how it is assembled."""
 
@@ -99,6 +138,7 @@ class BriefingConfig:
     allowed_forwarders: tuple[str, ...] = ()
     flush_at: str | None = None  # local HH:MM deadline to build with whatever has arrived
     editorial: EditorialConfig = field(default_factory=EditorialConfig)
+    local_conditions: LocalConditionsConfig | None = None  # None: no weather/snow segment
 
     def __post_init__(self) -> None:
         required = self.required_sources

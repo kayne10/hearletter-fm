@@ -6,7 +6,7 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -197,6 +197,7 @@ def test_handler_returns_partial_batch_failures(
     monkeypatch.setattr(builder, "process_batch", lambda *args, **kwargs: outcome)
     monkeypatch.setenv("PROCESSED_BUCKET", "processed")
     monkeypatch.setattr(builder, "get_config", lambda: None)
+    monkeypatch.setattr(builder, "get_conditions_fetcher", lambda: None)
 
     assert builder.handler({"Records": []}, None) == {
         "batchItemFailures": [{"itemIdentifier": "m-1"}]
@@ -216,6 +217,7 @@ class StubWriter:
 
     def write(self, **kwargs: Any) -> str:
         self.calls += 1
+        self.last_kwargs = kwargs
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
@@ -338,6 +340,7 @@ def test_handler_routes_flush_action(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(builder, "get_config", lambda: None)
     monkeypatch.setattr(builder, "get_script_writer", lambda: None)
+    monkeypatch.setattr(builder, "get_conditions_fetcher", lambda: None)
     monkeypatch.setenv("PROCESSED_BUCKET", "processed")
 
     assert builder.handler({"action": "flush"}, None) == {"briefings": ["ok"]}
@@ -580,3 +583,76 @@ def test_update_for_a_late_daily_keeps_the_weekly_it_already_had(
     first, second = day_script_list(store, "2026-10-12")
     assert staged_dew.content_digest() in first["included_digests"]
     assert staged_dew.content_digest() in second["included_digests"]
+
+
+class StubFetcher:
+    def __init__(self, result: Any) -> None:
+        self.result = result
+        self.dates: list[str] = []
+
+    def __call__(self, episode_date: str) -> Any:
+        self.dates.append(episode_date)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def run_with_fetcher(
+    store: LocalObjectStore,
+    config: BriefingConfig,
+    writer: StubWriter | None,
+    fetcher: StubFetcher,
+) -> Any:
+    return builder.process_batch(
+        [sqs_record(f"m-{k}", k) for k in ("a", "b", "c")],
+        read_raw=lambda ref: {"a": TLDR, "b": MORNING_BREW, "c": RUNDOWN}[ref.key],
+        processed=store,
+        config=config,
+        now=NOW,
+        script_writer=writer,
+        conditions_fetcher=fetcher,
+    )
+
+
+def test_local_conditions_are_fetched_once_for_the_episode_date(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    conditions = SimpleNamespace(to_prompt_dict=lambda: {"weather": "snowy"})
+    writer = StubWriter("Good morning. Fresh snow at Winter Park.")
+    fetcher = StubFetcher(conditions)
+
+    run_with_fetcher(store, config, writer, fetcher)
+    run_with_fetcher(store, config, writer, fetcher)  # redelivery: unchanged, no refetch
+
+    assert fetcher.dates == ["2026-10-12"]
+    assert writer.last_kwargs["local_conditions"] is conditions
+
+
+def test_local_conditions_failure_still_builds_ai_script(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    writer = StubWriter("Good morning. Today's big AI story is Anthropic.")
+
+    outcome = run_with_fetcher(store, config, writer, StubFetcher(TimeoutError("slow")))
+
+    assert outcome.failed_message_ids == []
+    assert only_script(store)["writer"] == "claude-opus-5-5"
+    assert writer.last_kwargs["local_conditions"] is None
+
+
+def test_template_mode_never_fetches_conditions(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    fetcher = StubFetcher(SimpleNamespace(to_prompt_dict=dict))
+
+    run_with_fetcher(store, config, None, fetcher)
+
+    assert fetcher.dates == []
+    assert only_script(store)["writer"] == "template"
+
+
+def test_conditions_fetcher_follows_config(config: BriefingConfig) -> None:
+    assert builder.build_conditions_fetcher(config) is not None
+    assert (
+        builder.build_conditions_fetcher(dataclasses.replace(config, local_conditions=None)) is None
+    )

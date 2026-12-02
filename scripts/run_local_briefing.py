@@ -109,6 +109,8 @@ def main() -> None:
             )
 
     builder = load_handler("briefing-builder")
+    # Weather/snow only feeds the Claude script, so skip the HTTP call in template mode.
+    conditions_fetcher = builder.build_conditions_fetcher(config) if args.ai_script else None
     outcome = builder.process_batch(
         [sqs_record(index, key) for index, key in enumerate(raw_by_key)],
         read_raw=lambda ref: raw_by_key[ref.key].read_bytes(),
@@ -116,6 +118,7 @@ def main() -> None:
         config=config,
         now=datetime.now(UTC),
         script_writer=script_writer,
+        conditions_fetcher=conditions_fetcher,
     )
     print(json.dumps(dataclasses.asdict(outcome), indent=2))
 
