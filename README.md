@@ -2,16 +2,91 @@
 
 Hearletter FM turns forwarded email newsletters into a private, podcast-like morning audio briefing.
 
-Core flow (see [docs/briefing-pipeline.md](docs/briefing-pipeline.md)):
+## Architecture
 
-```text
-Forward newsletters -> SES -> S3 raw MIME -> SQS (batch) -> briefing-builder -> script in S3
-  -> episode-producer -> one MP3 + email link from no-reply@
+Serverless and event-driven on AWS: two Lambdas, two SQS queues, and S3 as the system of record.
+Newsletter sources, editorial priorities, and the local weather and snow segment are managed in
+[config/briefing.json](config/briefing.json). The full design is in
+[docs/briefing-pipeline.md](docs/briefing-pipeline.md).
+
+```mermaid
+flowchart TD
+    you(["You forward newsletters<br/>listen@beta.hearletter.fm"])
+
+    subgraph ingest["Ingest"]
+        ses["SES inbound<br/>receipt rule"]
+        raw[("S3 raw-email<br/>raw MIME")]
+        rawq[["SQS raw-email<br/>batched, 60s window"]]
+    end
+
+    subgraph build["Build the script"]
+        builder["briefing-builder Lambda<br/>parse, clean, stage, write script"]
+        inbox[("S3 processed<br/>inbox/ staged newsletters")]
+        settleq[["SQS settle<br/>delayed 3 min"]]
+        scripts[("S3 processed<br/>scripts/ script.json")]
+    end
+
+    subgraph produce["Produce the episode"]
+        producer["episode-producer Lambda<br/>TTS, feed, email"]
+        audio[("S3 audio<br/>episodes/ MP3, feeds/, player/")]
+    end
+
+    subgraph publish["Listen"]
+        cdn["CloudFront<br/>secret path token"]
+        apps(["Podcast apps<br/>feed.xml"])
+        player(["Mobile web player"])
+        inboxmail(["Episode email"])
+    end
+
+    subgraph external["External services"]
+        claude["Claude<br/>script rewrite"]
+        meteo["Open-Meteo<br/>Denver weather, ski snow"]
+        tts["Amazon Polly or<br/>OpenAI TTS"]
+    end
+
+    you --> ses --> raw -- "ObjectCreated" --> rawq --> builder
+    builder <--> inbox
+    builder -- "day still waiting" --> settleq
+    settleq -- "quiet: build what arrived" --> builder
+    builder -. "fetch" .-> meteo
+    builder -. "rewrite, template fallback" .-> claude
+    builder -- "all sources in, or settled" --> scripts
+    scripts -- "ObjectCreated, async" --> producer
+    producer -. "synthesize" .-> tts
+    producer --> audio
+    producer -- "SES send" --> inboxmail
+    audio --> cdn
+    cdn --> apps
+    cdn --> player
 ```
 
-Newsletter sources are managed in [config/briefing.json](config/briefing.json).
+How a morning works:
 
-This repository is intentionally serverless-first and event-driven. Two Lambdas, one SQS queue, and S3 as the system of record keep it cheap and easy to reason about.
+1. **Forward.** You forward the day's newsletters. SES stores each raw email in S3, and the S3
+   event lands on the raw-email queue.
+2. **Stage.** The briefing builder parses each forward, keeps configured sources, cleans out
+   ads and footers, and stages the stories under the forwarder and local date.
+3. **Wait or build.** Once every daily newsletter is staged, the builder writes the script right
+   away. If one is missing, it schedules a settle check. When forwarding has been quiet for 3
+   minutes, the day is built from whatever arrived. A weekly joins the next episode built within
+   7 days.
+4. **Write.** Claude turns the stories into a podcast-style script. It opens with Denver weather
+   and a ski snow report from Open-Meteo. If Claude fails, the template script is used, and if
+   the weather fetch fails, that segment is skipped.
+5. **Produce.** The new script triggers the episode producer. It synthesizes the MP3, rewrites
+   the podcast feed and the player's episode list, and emails you a link.
+6. **Listen.** CloudFront serves the feed, MP3s, and web player from the private audio bucket.
+   Every URL carries a secret token.
+
+Reliability, briefly:
+
+- **Idempotent.** Scripts and episodes are keyed by a fingerprint of the newsletter content.
+  Redeliveries and re-forwards build nothing new, and a changed or late newsletter becomes an
+  "(update N)" episode.
+- **Dead-letter queues.** Each queue has one, and so do async episode-producer invocations.
+  The CloudWatch dashboard shows all three.
+- **Never blocked on a vendor.** Claude, Open-Meteo, and a missing newsletter each degrade the
+  episode instead of stopping it.
 
 ## Repository Layout
 
@@ -21,16 +96,18 @@ hearletter-fm/
 │   └── briefing.json       # Newsletter sources that make up the morning briefing
 ├── docs/                   # Pipeline design, bootstrap checklist, plans
 ├── infra/
-│   └── terraform/          # AWS stack (SES, S3, SQS, Lambda, CloudWatch dashboard)
+│   └── terraform/          # AWS stack (SES, S3, SQS, Lambda, CloudFront, CloudWatch dashboard)
 ├── packages/
 │   ├── domain/             # Briefing domain models and config types
 │   └── utils/              # Text helpers
 ├── scripts/                # Packaging, local runner, raw email inspector
 ├── services/
-│   ├── briefing-builder/   # SQS batch of raw emails -> one daily script
-│   ├── episode-producer/   # Script -> MP3 -> email
-│   └── shared/             # Parsing, cleaning, script, TTS, storage, notification
-└── tests/
+│   ├── briefing-builder/   # Raw emails and settle checks -> one daily script
+│   ├── episode-producer/   # Script -> MP3, feed, player list, email
+│   └── shared/             # Parsing, cleaning, script writing, weather, TTS, storage, feed
+├── tests/
+└── web/
+    └── player/             # Static mobile web player served by CloudFront
 ```
 
 ## Local Development
@@ -106,14 +183,14 @@ no longer expires. Treat the URL like a password. To rotate it, run
 
 ## Generating Today's Episode On Demand
 
-Forward the newsletters, then run:
+A day missing a newsletter builds on its own about 3 minutes after your last forward. To build
+today's episode immediately from whatever has arrived, run:
 
 ```bash
 make episode
 ```
 
-It builds today's episode from whatever has arrived and the MP3 email follows. Running it again
-does nothing unless the newsletters changed.
+The MP3 email follows. Running it again does nothing unless the newsletters changed.
 
 ## Managing Newsletter Sources
 
@@ -144,8 +221,14 @@ The OpenAI key lives in Secrets Manager as the raw key or JSON like `{"api_key":
 
 ## Observability
 
-`terraform output dashboard_url` links to a CloudWatch dashboard covering S3, SQS, both Lambdas,
-SES sending, and the pipeline's structured log events. To tail logs:
+`terraform output dashboard_url` links to a CloudWatch dashboard covering S3, SQS (including
+short-day settle checks), both Lambdas, SES sending, and the pipeline's structured log events.
+
+Each dead-letter queue has a CloudWatch alarm that fires when it holds any message. Pass
+`-var="alarm_email=you@example.com"` to get an email when one fires or clears. Confirm the SNS
+subscription email once after the first apply.
+
+To tail logs:
 
 ```bash
 aws logs tail /aws/lambda/hearletter-fm-dev-briefing-builder --follow --region us-east-2

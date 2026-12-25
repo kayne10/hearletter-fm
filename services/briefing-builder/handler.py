@@ -1,6 +1,7 @@
 """Lambda: batch of raw forwarded emails -> one daily morning-briefing script.
 
-Trigger: SQS queue fed by S3 ObjectCreated notifications on the raw-email bucket.
+Triggers: SQS queue fed by S3 ObjectCreated notifications on the raw-email bucket, and the
+settle queue carrying this function's own delayed "settle" checks.
 
 SQS batching (batch size = number of sources, 60s window) is best-effort: newsletters can
 arrive in different batches or different Lambda invocations. So each configured newsletter is
@@ -10,9 +11,15 @@ newsletter content, so re-sending the same emails at any time is a no-op, while 
 newsletter produces a new version of the day's episode. A conditional write keeps each version
 exactly-once even when two invocations race.
 
-A scheduled "flush" invocation at the config's flush_at local time is the deadline: it builds
-today's briefing from whatever has been staged, so a missing or unrecognised newsletter can't
-block the episode.
+A missing newsletter (a holiday, a skipped issue) must not block the episode. With
+settle_seconds set, a batch that leaves the day waiting sends a settle check delayed by that
+quiet period. Newsletters are forwarded in one burst, so if nothing new was staged by the time it
+fires, the burst is over and the day is built from whatever arrived. A newer batch sends its own
+check, which supersedes older ones. A day with only optional issues (a weekly) is left waiting so
+they carry over as usual.
+
+A scheduled "flush" invocation at the config's flush_at local time is a fixed deadline that does
+the same for today; a manual flush does it on demand.
 
 When an Anthropic key is configured, Claude rewrites the template script into a podcast-style
 script. Any Claude failure keeps the template text, so the episode is never blocked. If the config
@@ -63,12 +70,39 @@ ConditionsFetcher = Callable[[str], "LocalConditions"]
 SES_SETUP_KEY_SUFFIX = "AMAZON_SES_SETUP_NOTIFICATION"
 SCRIPT_FILE_NAME = "script.json"
 FLUSH_ACTION = "flush"
+SETTLE_ACTION = "settle"
 
 _config: BriefingConfig | None = None
 _script_writer: ScriptWriter | None = None
 _script_writer_loaded = False
 _conditions_fetcher: ConditionsFetcher | None = None
 _conditions_fetcher_loaded = False
+
+
+@dataclass(frozen=True, slots=True)
+class SettleRequest:
+    """A delayed check: build the day if nothing new was staged since `staged_count`."""
+
+    forwarder: str
+    episode_date: str
+    staged_count: int
+
+    def to_body(self) -> str:
+        return json.dumps({"action": SETTLE_ACTION, **dataclasses.asdict(self)})
+
+    @classmethod
+    def from_body(cls, body: str) -> SettleRequest:
+        raw = json.loads(body)
+        if raw.get("action") != SETTLE_ACTION:
+            raise ValueError(f"Not a settle message: {body[:200]}")
+        return cls(
+            forwarder=str(raw["forwarder"]),
+            episode_date=date.fromisoformat(str(raw["episode_date"])).isoformat(),
+            staged_count=int(raw["staged_count"]),
+        )
+
+
+SettleScheduler = Callable[[SettleRequest], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,25 +136,49 @@ def handler(event: dict[str, Any], context: object) -> dict[str, Any]:
         log_json("briefing_flush_processed", briefings=results)
         return {"briefings": results}
 
-    outcome = process_batch(
-        event.get("Records", []),
-        read_raw=lambda ref: S3ObjectStore(bucket=ref.bucket, s3_client=s3_client).get_bytes(
-            ref.key
-        ),
-        processed=S3ObjectStore(bucket=os.environ["PROCESSED_BUCKET"], s3_client=s3_client),
-        config=get_config(),
-        now=datetime.now(UTC),
-        script_writer=get_script_writer(),
-        conditions_fetcher=get_conditions_fetcher(),
-    )
-    log_json(
-        "briefing_batch_processed",
-        staged=outcome.staged,
-        ignored=outcome.ignored,
-        briefings=outcome.briefings,
-        failed_message_ids=outcome.failed_message_ids,
-    )
-    return {"batchItemFailures": [{"itemIdentifier": mid} for mid in outcome.failed_message_ids]}
+    records = event.get("Records", [])
+    processed = S3ObjectStore(bucket=os.environ["PROCESSED_BUCKET"], s3_client=s3_client)
+    settle_records = [record for record in records if is_settle_record(record)]
+    failed: list[str] = []
+    if settle_records:
+        settled = process_settle_records(
+            settle_records,
+            processed=processed,
+            config=get_config(),
+            now=datetime.now(UTC),
+            script_writer=get_script_writer(),
+            conditions_fetcher=get_conditions_fetcher(),
+        )
+        log_json(
+            "briefing_settle_processed",
+            briefings=settled.briefings,
+            failed_message_ids=settled.failed_message_ids,
+        )
+        failed += settled.failed_message_ids
+
+    email_records = [record for record in records if not is_settle_record(record)]
+    if email_records or not settle_records:
+        outcome = process_batch(
+            email_records,
+            read_raw=lambda ref: S3ObjectStore(bucket=ref.bucket, s3_client=s3_client).get_bytes(
+                ref.key
+            ),
+            processed=processed,
+            config=get_config(),
+            now=datetime.now(UTC),
+            script_writer=get_script_writer(),
+            conditions_fetcher=get_conditions_fetcher(),
+            schedule_settle=get_settle_scheduler(),
+        )
+        log_json(
+            "briefing_batch_processed",
+            staged=outcome.staged,
+            ignored=outcome.ignored,
+            briefings=outcome.briefings,
+            failed_message_ids=outcome.failed_message_ids,
+        )
+        failed += outcome.failed_message_ids
+    return {"batchItemFailures": [{"itemIdentifier": mid} for mid in failed]}
 
 
 def get_config() -> BriefingConfig:
@@ -165,6 +223,43 @@ def build_conditions_fetcher(config: BriefingConfig) -> ConditionsFetcher | None
     return fetch
 
 
+def get_settle_scheduler() -> SettleScheduler | None:
+    """None when settle_seconds is off. The queue URL is set by Terraform."""
+
+    config = get_config()
+    if config.settle_seconds is None:
+        return None
+    queue_url = os.environ.get("SETTLE_QUEUE_URL")
+    if not queue_url:
+        log_json("settle_disabled", reason="SETTLE_QUEUE_URL is not set")
+        return None
+    import boto3
+
+    return build_settle_scheduler(
+        sqs_client=boto3.client("sqs"), queue_url=queue_url, delay_seconds=config.settle_seconds
+    )
+
+
+def build_settle_scheduler(
+    *, sqs_client: Any, queue_url: str, delay_seconds: int
+) -> SettleScheduler:
+    def schedule(request: SettleRequest) -> None:
+        sqs_client.send_message(
+            QueueUrl=queue_url, MessageBody=request.to_body(), DelaySeconds=delay_seconds
+        )
+        log_json("settle_scheduled", delay_seconds=delay_seconds, **dataclasses.asdict(request))
+
+    return schedule
+
+
+def is_settle_record(record: dict[str, Any]) -> bool:
+    try:
+        body = json.loads(str(record.get("body", "")))
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("action") == SETTLE_ACTION
+
+
 def process_batch(
     records: Iterable[dict[str, Any]],
     *,
@@ -174,8 +269,12 @@ def process_batch(
     now: datetime,
     script_writer: ScriptWriter | None = None,
     conditions_fetcher: ConditionsFetcher | None = None,
+    schedule_settle: SettleScheduler | None = None,
 ) -> BatchOutcome:
-    """Stage every email in the batch, then try to finish each affected day's briefing."""
+    """Stage every email in the batch, then try to finish each affected day's briefing.
+
+    A day still waiting afterwards gets a delayed settle check when schedule_settle is set.
+    """
 
     outcome = BatchOutcome()
     failed: set[str] = set()
@@ -211,12 +310,82 @@ def process_batch(
             outcome.briefings.append(
                 {"forwarder": forwarder, "episode_date": episode_date, **status}
             )
+            if status["status"] == "waiting" and schedule_settle is not None:
+                schedule_settle(
+                    SettleRequest(
+                        forwarder=forwarder,
+                        episode_date=episode_date,
+                        staged_count=status["staged_count"],
+                    )
+                )
         except Exception as exc:
             log_json("briefing_failed", forwarder=forwarder, date=episode_date, error=repr(exc))
             failed.update(message_ids)  # redeliver; staging is idempotent
 
     outcome.failed_message_ids = sorted(mid for mid in failed if mid)
     return outcome
+
+
+def process_settle_records(
+    records: Iterable[dict[str, Any]],
+    *,
+    processed: ObjectStore,
+    config: BriefingConfig,
+    now: datetime,
+    script_writer: ScriptWriter | None = None,
+    conditions_fetcher: ConditionsFetcher | None = None,
+) -> BatchOutcome:
+    outcome = BatchOutcome()
+    for record in records:
+        message_id = str(record.get("messageId", ""))
+        try:
+            request = SettleRequest.from_body(str(record.get("body", "")))
+            status = settle_briefing(
+                request,
+                processed=processed,
+                config=config,
+                created_at=iso(now),
+                script_writer=script_writer,
+                conditions_fetcher=conditions_fetcher,
+            )
+            outcome.briefings.append(
+                {"forwarder": request.forwarder, "episode_date": request.episode_date, **status}
+            )
+        except Exception as exc:
+            log_json("settle_failed", message_id=message_id, error=repr(exc))
+            outcome.failed_message_ids.append(message_id)
+    return outcome
+
+
+def settle_briefing(
+    request: SettleRequest,
+    *,
+    processed: ObjectStore,
+    config: BriefingConfig,
+    created_at: str,
+    script_writer: ScriptWriter | None = None,
+    conditions_fetcher: ConditionsFetcher | None = None,
+) -> dict[str, Any]:
+    """Build the day from what arrived, unless the burst is still going or is weekly-only.
+
+    Safe to repeat: finalize_briefing is idempotent, so duplicate or stale checks build nothing.
+    """
+
+    staged = load_staged(processed, request.forwarder, request.episode_date, config)
+    if len(staged) > request.staged_count:
+        return {"status": "superseded", "staged_count": len(staged)}
+    if not any(is_required(item, config) for item in staged):
+        return {"status": "waiting_for_required", "staged_count": len(staged)}
+    return finalize_briefing(
+        forwarder=request.forwarder,
+        episode_date=request.episode_date,
+        processed=processed,
+        config=config,
+        created_at=created_at,
+        script_writer=script_writer,
+        required_sources=1,
+        conditions_fetcher=conditions_fetcher,
+    )
 
 
 def raw_email_refs(sqs_body: str) -> list[RawEmailRef]:
@@ -347,7 +516,12 @@ def finalize_briefing(
     ready = len(present) + (len(optional) if required_sources else 0)
     if not newsletters or (not existing and ready < needed):
         missing = [s.email for s in config.required_sources if s.email not in present]
-        return {"status": "waiting", "present": sorted(present), "missing": missing}
+        return {
+            "status": "waiting",
+            "present": sorted(present),
+            "missing": missing,
+            "staged_count": len(staged),
+        }
 
     key = script_key(forwarder, episode_date, briefing_fingerprint(newsletters))
     if key in existing:

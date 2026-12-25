@@ -144,3 +144,10 @@ def test_repo_config_has_denver_and_the_four_resorts() -> None:
         "Copper Mountain",
         "Taos Ski Valley",
     ]
+
+
+def test_settle_seconds_range() -> None:
+    assert parse_briefing_config({"sources": [SOURCE]}).settle_seconds is None
+    assert parse_briefing_config({"sources": [SOURCE], "settle_seconds": 180}).settle_seconds == 180
+    with pytest.raises(ValueError, match="settle_seconds"):
+        parse_briefing_config({"sources": [SOURCE], "settle_seconds": 1800})

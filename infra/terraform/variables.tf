@@ -102,6 +102,12 @@ variable "enable_s3_request_metrics" {
   default     = false
 }
 
+variable "alarm_email" {
+  description = "Email notified when a dead-letter queue alarm fires or clears. Empty disables notifications."
+  type        = string
+  default     = ""
+}
+
 variable "anthropic_api_key_secret_arn" {
   description = "Secrets Manager ARN holding the Anthropic API key (raw or JSON with api_key). Empty disables the Claude script writer."
   type        = string

@@ -92,6 +92,24 @@ resource "aws_sqs_queue_policy" "raw_email" {
   })
 }
 
+# Delayed "settle" checks the builder sends itself: build a short day once forwarding goes quiet.
+resource "aws_sqs_queue" "settle_dlq" {
+  name                      = "${local.name_prefix}-settle-dlq"
+  message_retention_seconds = 1209600
+  tags                      = local.common_tags
+}
+
+resource "aws_sqs_queue" "settle" {
+  name                       = "${local.name_prefix}-settle"
+  visibility_timeout_seconds = 6 * local.briefing_builder_timeout
+  message_retention_seconds  = 86400 # a check older than a day is moot
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.settle_dlq.arn
+    maxReceiveCount     = 5
+  })
+  tags = local.common_tags
+}
+
 # Async invocations of episode-producer that still fail after retries land here.
 resource "aws_sqs_queue" "episode_dlq" {
   name                      = "${local.name_prefix}-episode-dlq"
@@ -155,9 +173,15 @@ data "aws_iam_policy_document" "briefing_builder" {
   }
 
   statement {
-    sid       = "ConsumeRawEmailQueue"
+    sid       = "ConsumeQueues"
     actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
-    resources = [aws_sqs_queue.raw_email.arn]
+    resources = [aws_sqs_queue.raw_email.arn, aws_sqs_queue.settle.arn]
+  }
+
+  statement {
+    sid       = "ScheduleSettleChecks"
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.settle.arn]
   }
 
   dynamic "statement" {
@@ -272,6 +296,7 @@ resource "aws_lambda_function" "briefing_builder" {
   environment {
     variables = {
       PROCESSED_BUCKET = aws_s3_bucket.processed.bucket
+      SETTLE_QUEUE_URL = aws_sqs_queue.settle.url
       # Claude rewrites the script when a key secret is set; otherwise the template is used.
       ANTHROPIC_API_KEY_SECRET_ARN = var.anthropic_api_key_secret_arn
       SCRIPT_WRITER                = var.script_writer
@@ -292,6 +317,17 @@ resource "aws_lambda_event_source_mapping" "briefing_builder_from_raw_email" {
   function_response_types            = ["ReportBatchItemFailures"]
 
   # Fewer concurrent pollers means fewer split batches. 2 is the minimum AWS allows.
+  scaling_config {
+    maximum_concurrency = 2
+  }
+}
+
+resource "aws_lambda_event_source_mapping" "briefing_builder_from_settle" {
+  event_source_arn        = aws_sqs_queue.settle.arn
+  function_name           = aws_lambda_function.briefing_builder.arn
+  batch_size              = 1 # each check may write a script; keep failures isolated
+  function_response_types = ["ReportBatchItemFailures"]
+
   scaling_config {
     maximum_concurrency = 2
   }
