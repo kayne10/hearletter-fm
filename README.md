@@ -221,8 +221,14 @@ The OpenAI key lives in Secrets Manager as the raw key or JSON like `{"api_key":
 
 ## Observability
 
-`terraform output dashboard_url` links to a CloudWatch dashboard covering S3, SQS, both Lambdas,
-SES sending, and the pipeline's structured log events. To tail logs:
+`terraform output dashboard_url` links to a CloudWatch dashboard covering S3, SQS (including
+short-day settle checks), both Lambdas, SES sending, and the pipeline's structured log events.
+
+Each dead-letter queue has a CloudWatch alarm that fires when it holds any message. Pass
+`-var="alarm_email=you@example.com"` to get an email when one fires or clears. Confirm the SNS
+subscription email once after the first apply.
+
+To tail logs:
 
 ```bash
 aws logs tail /aws/lambda/hearletter-fm-dev-briefing-builder --follow --region us-east-2
