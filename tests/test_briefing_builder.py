@@ -198,6 +198,7 @@ def test_handler_returns_partial_batch_failures(
     monkeypatch.setenv("PROCESSED_BUCKET", "processed")
     monkeypatch.setattr(builder, "get_config", lambda: None)
     monkeypatch.setattr(builder, "get_conditions_fetcher", lambda: None)
+    monkeypatch.setattr(builder, "get_settle_scheduler", lambda: None)
 
     assert builder.handler({"Records": []}, None) == {
         "batchItemFailures": [{"itemIdentifier": "m-1"}]
@@ -656,3 +657,184 @@ def test_conditions_fetcher_follows_config(config: BriefingConfig) -> None:
     assert (
         builder.build_conditions_fetcher(dataclasses.replace(config, local_conditions=None)) is None
     )
+
+
+# --- Settle: build after the forwarding burst goes quiet --------------------------------------
+
+
+class SettleQueue:
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    def __call__(self, request: Any) -> None:
+        self.requests.append(request)
+
+    def records(self) -> list[dict[str, Any]]:
+        return [
+            {"messageId": f"settle-{index}", "body": request.to_body()}
+            for index, request in enumerate(self.requests)
+        ]
+
+
+def forward(
+    emails: dict[str, bytes],
+    *,
+    store: LocalObjectStore,
+    config: BriefingConfig,
+    queue: SettleQueue,
+) -> Any:
+    return builder.process_batch(
+        [sqs_record(f"m-{key}", key) for key in emails],
+        read_raw=lambda ref: emails[ref.key],
+        processed=store,
+        config=config,
+        now=NOW,
+        schedule_settle=queue,
+    )
+
+
+def settle(store: LocalObjectStore, config: BriefingConfig, records: list[dict[str, Any]]) -> Any:
+    return builder.process_settle_records(records, processed=store, config=config, now=NOW)
+
+
+def test_settle_builds_a_short_day_after_the_burst(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    queue = SettleQueue()
+
+    outcome = forward({"a": TLDR, "b": MORNING_BREW}, store=store, config=config, queue=queue)
+
+    assert outcome.briefings[0]["status"] == "waiting"
+    (request,) = queue.requests
+    assert (request.episode_date, request.staged_count) == ("2026-10-12", 2)
+
+    settled = settle(store, config, queue.records())
+
+    assert settled.failed_message_ids == []
+    assert settled.briefings[0]["status"] == "built"
+    assert only_script(store)["sources"] == ["dan@tldrnewsletter.com", "crew@morningbrew.com"]
+
+
+def test_older_settle_check_is_superseded_by_a_later_forward(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    queue = SettleQueue()
+    forward({"a": TLDR}, store=store, config=config, queue=queue)
+    forward({"b": MORNING_BREW}, store=store, config=config, queue=queue)
+    first, second = queue.records()
+
+    assert settle(store, config, [first]).briefings[0]["status"] == "superseded"
+    assert script_keys(store) == []
+    assert settle(store, config, [second]).briefings[0]["status"] == "built"
+
+
+def test_full_burst_builds_immediately_without_a_settle_check(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    queue = SettleQueue()
+
+    forward({"a": TLDR, "b": MORNING_BREW, "c": RUNDOWN}, store=store, config=config, queue=queue)
+
+    assert queue.requests == []
+    assert len(script_keys(store)) == 1
+
+
+def test_late_settle_check_after_full_build_changes_nothing(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    queue = SettleQueue()
+    forward({"a": TLDR, "b": MORNING_BREW}, store=store, config=config, queue=queue)
+    stale = queue.records()
+    forward({"c": RUNDOWN}, store=store, config=config, queue=queue)  # completes the day
+
+    assert settle(store, config, stale).briefings[0]["status"] == "superseded"
+    assert len(script_keys(store)) == 1
+
+
+def test_duplicate_settle_checks_build_once(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    queue = SettleQueue()
+    forward({"a": TLDR}, store=store, config=config, queue=queue)
+    forward({"a": TLDR}, store=store, config=config, queue=queue)  # re-forward, same count
+
+    results = settle(store, config, queue.records())
+
+    assert [item["status"] for item in results.briefings] == ["built", "unchanged"]
+    assert len(script_keys(store)) == 1
+
+
+def test_weekly_alone_is_left_to_carry_over(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    queue = SettleQueue()
+    forward({"w": dew(at(12, "05:50"))}, store=store, config=config, queue=queue)
+
+    settled = settle(store, config, queue.records())
+
+    assert settled.briefings[0]["status"] == "waiting_for_required"
+    assert script_keys(store) == []
+
+
+def test_malformed_settle_message_fails_for_redelivery(
+    store: LocalObjectStore, config: BriefingConfig
+) -> None:
+    bad = {"messageId": "bad", "body": json.dumps({"action": "settle", "forwarder": "x"})}
+
+    assert settle(store, config, [bad]).failed_message_ids == ["bad"]
+
+
+def test_settle_scheduler_sends_a_delayed_message() -> None:
+    sent: list[dict[str, Any]] = []
+    sqs = SimpleNamespace(send_message=lambda **kwargs: sent.append(kwargs))
+    schedule = builder.build_settle_scheduler(sqs_client=sqs, queue_url="q", delay_seconds=180)
+
+    schedule(builder.SettleRequest("reader@example.com", "2026-10-12", 2))
+
+    (message,) = sent
+    assert message["DelaySeconds"] == 180 and message["QueueUrl"] == "q"
+    assert builder.SettleRequest.from_body(message["MessageBody"]).staged_count == 2
+
+
+def test_handler_routes_settle_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[dict[str, Any]]] = []
+
+    def fake_settle(records: list[dict[str, Any]], **kwargs: Any) -> Any:
+        calls.append(records)
+        return builder.BatchOutcome(failed_message_ids=["s-1"])
+
+    monkeypatch.setattr(builder, "process_settle_records", fake_settle)
+    monkeypatch.setattr(builder, "process_batch", lambda *a, **k: pytest.fail("not an email"))
+    monkeypatch.setattr(builder, "get_config", lambda: None)
+    monkeypatch.setattr(builder, "get_script_writer", lambda: None)
+    monkeypatch.setattr(builder, "get_conditions_fetcher", lambda: None)
+    monkeypatch.setenv("PROCESSED_BUCKET", "processed")
+    record = {
+        "messageId": "s-1",
+        "body": builder.SettleRequest("r@x.com", "2026-10-12", 1).to_body(),
+    }
+
+    result = builder.handler({"Records": [record]}, None)
+
+    assert result == {"batchItemFailures": [{"itemIdentifier": "s-1"}]}
+    assert calls == [[record]]
+
+
+@pytest.mark.parametrize("morning_sources", [3, 2])  # full burst, and a day missing The Rundown
+def test_weekly_forwarded_the_night_before_joins_next_mornings_episode(
+    store: LocalObjectStore, config: BriefingConfig, morning_sources: int
+) -> None:
+    queue = SettleQueue()
+    forward({"w": dew(at(11, "22:50"))}, store=store, config=config, queue=queue)
+    night = settle(store, config, queue.records())
+    assert night.briefings[0]["status"] == "waiting_for_required"
+    assert day_script_list(store, "2026-10-11") == []
+
+    morning = dict(list(dailies(at(12), "mon").items())[:morning_sources])
+    queue = SettleQueue()
+    forward(morning, store=store, config=config, queue=queue)
+    settle(store, config, queue.records())
+
+    (script,) = day_script_list(store, "2026-10-12")
+    assert DEW_EMAIL in script["sources"]
+    assert len(script["sources"]) == morning_sources + 1

@@ -60,6 +60,9 @@ def parse_briefing_config(raw: Mapping[str, Any]) -> BriefingConfig:
         min_sources=int(min_sources) if min_sources is not None else None,
         allowed_forwarders=lowered(raw.get("allowed_forwarders", [])),
         flush_at=str(raw["flush_at"]) if raw.get("flush_at") else None,
+        settle_seconds=int(raw["settle_seconds"])
+        if raw.get("settle_seconds") is not None
+        else None,
         editorial=parse_editorial(raw.get("editorial") or {}),
         local_conditions=parse_local_conditions(raw.get("local_conditions")),
     )

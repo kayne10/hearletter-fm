@@ -12,6 +12,7 @@ from typing import Any
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 _LOCAL_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 DEFAULT_LOCAL_SEGMENT_SECONDS = 40
+MAX_SQS_DELAY_SECONDS = 900  # settle checks ride on SQS message delays
 
 
 def slugify(value: str) -> str:
@@ -137,6 +138,8 @@ class BriefingConfig:
     min_sources: int | None = None
     allowed_forwarders: tuple[str, ...] = ()
     flush_at: str | None = None  # local HH:MM deadline to build with whatever has arrived
+    # Quiet period after the last forward before building with whatever has arrived.
+    settle_seconds: int | None = None
     editorial: EditorialConfig = field(default_factory=EditorialConfig)
     local_conditions: LocalConditionsConfig | None = None  # None: no weather/snow segment
 
@@ -153,6 +156,10 @@ class BriefingConfig:
                 raise ValueError(f"{source.email}: max_stories must be at least 1")
         if self.flush_at is not None and not _LOCAL_TIME_RE.match(self.flush_at):
             raise ValueError("flush_at must be a 24-hour local time like 08:00")
+        if self.settle_seconds is not None and not 30 <= self.settle_seconds <= (
+            MAX_SQS_DELAY_SECONDS
+        ):
+            raise ValueError(f"settle_seconds must be between 30 and {MAX_SQS_DELAY_SECONDS}")
 
     @property
     def stories_to_stage(self) -> int:

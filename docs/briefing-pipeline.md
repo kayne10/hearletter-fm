@@ -10,6 +10,8 @@ Forward newsletters to listen@beta.hearletter.fm
   -> briefing-builder Lambda         batch size = number of sources, 60s window
        parse forward -> filter by source -> clean -> stage
        -> S3 processed bucket       inbox/<forwarder>/<date>/<source>.json
+       -> still waiting: delayed settle check -> SQS settle (DLQ: settle-dlq) -> same Lambda,
+                                     builds from what arrived once forwarding is quiet
        -> once all sources staged:   template script -> Claude rewrite (template on failure)
                                      scripts/<forwarder>/<date>/<fingerprint>/script.json
   -> S3 ObjectCreated (scripts/**/script.json) -> episode-producer Lambda (async, DLQ: episode-dlq)
@@ -17,7 +19,7 @@ Forward newsletters to listen@beta.hearletter.fm
        -> SES email from no-reply@beta.hearletter.fm with a link to the MP3
 ```
 
-Two Lambdas, one work queue, two dead-letter queues.
+Two Lambdas, two work queues, three dead-letter queues.
 
 ## Source config
 
@@ -33,6 +35,7 @@ Two Lambdas, one work queue, two dead-letter queues.
 | `sources[].carry_over_days` | For an optional source: how many days an unused issue waits for an episode (default 7). |
 | `sources[].max_stories` | Per-source cap on staged stories, for example 2 for a long weekly. |
 | `sources[].sender_names` | From display names, case-insensitive. Last resort when the address is new. |
+| `settle_seconds` | Quiet period (30-900s) after your last forward before a short day is built from whatever arrived. `null` turns it off. See "Short days" below. |
 | `flush_at` | Optional local `HH:MM` for a daily scheduled flush. Off (`null`) by default; see "Short days" below. |
 | `min_sources` | Sources needed before the script is built. `null` means all of them. |
 | `max_stories_per_source` | Stories read from each newsletter. |
@@ -95,7 +98,23 @@ when the required sources are all present. The batch is just the wake-up call.
 ## Short days
 
 If a newsletter doesn't arrive, because it didn't publish, you skipped it, or its sender isn't
-recognised, the day keeps waiting. Build it from whatever has arrived with a manual flush. It uses
+recognised, the day can't complete on its own. Settle checks handle this automatically.
+
+Newsletters are forwarded in one burst, within a minute or so. When a batch leaves the day
+waiting, the builder sends itself a settle check on the settle queue, delayed by `settle_seconds`
+(180 by default). When the check fires:
+
+- **More newsletters were staged since it was sent:** it does nothing. The later batch sent its
+  own check, so the quiet period restarts from the last forward.
+- **Only optional issues, such as a weekly, are staged:** it does nothing. They carry over to
+  the next episode as usual.
+- **Otherwise:** it builds the day from whatever arrived.
+
+A full burst still builds right away, with no check. A newsletter forwarded after a settle build
+produces an update, described below. Repeated or stale checks build nothing, because builds are
+idempotent.
+
+To build by hand instead, for example with settle checks off, run a manual flush. It uses
 today's date in the config timezone, so run it the same day:
 
 ```bash
@@ -253,8 +272,8 @@ leaves the browser.
 
 ## Known limits
 
-- A day with a missing newsletter waits until you run a manual flush. If short days become
-  common, a quiet period works at any hour: build 30 minutes after the day's last arrival.
+- Settle checks assume one forwarding burst per morning. If you forward newsletters more than
+  `settle_seconds` apart, the first ones build a partial episode and the rest arrive as an update.
 - Claude writes the script, but the voice is still OpenAI TTS by default, because Claude has
   no text-to-speech. `tts_provider = "polly"` removes the OpenAI dependency at some cost to voice
   quality.

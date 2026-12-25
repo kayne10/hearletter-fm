@@ -89,6 +89,7 @@ locals {
         metrics = [
           ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", aws_sqs_queue.raw_email_dlq.name, { label = "raw-email DLQ" }],
           [".", ".", ".", aws_sqs_queue.episode_dlq.name, { label = "episode DLQ" }],
+          [".", ".", ".", aws_sqs_queue.settle_dlq.name, { label = "settle DLQ" }],
         ]
       }
     },
@@ -256,7 +257,7 @@ locals {
           "SOURCE '${aws_cloudwatch_log_group.briefing_builder.name}'",
           "| SOURCE '${aws_cloudwatch_log_group.episode_producer.name}'",
           "| fields @timestamp, @log, message, @message",
-          "| filter message in ['briefing_batch_processed', 'briefing_flush_processed', 'script_writer_failed', 'episodes_produced', 'raw_email_failed', 'briefing_failed']",
+          "| filter message in ['briefing_batch_processed', 'briefing_flush_processed', 'briefing_settle_processed', 'script_writer_failed', 'episodes_produced', 'raw_email_failed', 'briefing_failed', 'settle_failed']",
           "| sort @timestamp desc",
           "| limit 50",
         ])
